@@ -9,7 +9,8 @@ This GitHub Action automates the process of upgrading the runtime of a Substrate
 - Checks if the provided account has the necessary sudo or proxy privileges.
 - Supports upgrades without an account (manual submission required).
 - Submits the `authorizeUpgrade` and `applyAuthorizedUpgrade` extrinsics if an account is provided.
-- Supports both standalone chains and parachains with relaychain validation.
+- Supports both standalone chains and parachains, authorizing parachain upgrades via **XCM** from the relay chain or a sibling governance parachain (e.g. Asset Hub).
+- Fails fast with the on-chain error if the authorize extrinsic or its XCM fails (e.g. `BadOrigin` on the target chain), instead of waiting for the timeout.
 - Option for dry-run validation (no transaction submission).
 
 ## Inputs
@@ -19,7 +20,8 @@ This GitHub Action automates the process of upgrading the runtime of a Substrate
 | `targetChainUrl` | WebSocket URL of the target chain.                                   | ✅ |
 | `wasmPath` | Path or URL to the WASM runtime file.                                | ✅ |
 | `account` | Secret or mnemonic of the account used to sign transactions. Can be omitted for manual submission. | ❌ |
-| `relaychainUrl` | WebSocket URL of the relaychain (for parachain upgrade via **XCM**). | ❌ |
+| `governanceChainUrl` | WebSocket URL of the chain whose sudo authorizes a parachain upgrade via **XCM**: the relay chain, or a sibling parachain such as Asset Hub. | ❌ |
+| `relaychainUrl` | Deprecated alias of `governanceChainUrl`. Set only one of the two. | ❌ |
 | `dryRun` | If set to `true`, only validates inputs and skips transaction submission. | ❌ |
 
 ## Usage
@@ -46,7 +48,7 @@ jobs:
           targetChainUrl: "wss://your-chain-url"
           wasmPath: "https://your-wasm-file-url"
           account: ${{ secrets.ACCOUNT_SECRET }}  # Optional
-          relaychainUrl: "wss://your-relaychain-url"  # Optional
+          governanceChainUrl: "wss://your-relaychain-or-asset-hub-url"  # Optional
           dryRun: "false"  # Optional (set to true for dry run)
 ```
 
@@ -76,6 +78,6 @@ jobs:
 
 - If the provided WASM file is a URL, it will be downloaded before processing.
 - If an authorized upgrade is already pending, the action will fail unless the hash matches.
-- The relaychain URL is only required if submitting the upgrade via a relaychain using **XCM**.
+- `governanceChainUrl` is only required if the upgrade is authorized via **XCM**. Which chain to use depends on the target's XCM config: the relay chain works when the target converts `Parent` to Root (`ParentAsSuperuser`); otherwise use the chain its `GovernanceLocation` points to (e.g. Asset Hub for Westend Bulletin). From a sibling parachain the action sends via `polkadotXcm` to `(1, Parachain(id))`; from the relay chain via `xcmPallet` to `(0, Parachain(id))`. Both send `UnpaidExecution` + `Transact(Superuser, system.authorize_upgrade)`.
 - The `dryRun` option allows you to validate inputs without submitting any transactions.
 - If no account is provided, the upgrade authorization will not be submitted automatically. Instead, the required extrinsic details will be displayed for manual execution.
