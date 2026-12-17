@@ -7,6 +7,7 @@ const fs = require('fs');
 const { execSync } = require('child_process');
 const axios = require('axios');
 const path = require('path');
+const { checkSubmitOutcome, findXcmFailure } = require('./outcome');
 
 // Function to download the file if it's a URL
 const downloadFile = async (url, outputPath) => {
@@ -40,7 +41,12 @@ async function main() {
     // 1. Read inputs
     const targetChainUrl = core.getInput('targetChainUrl');
     const accountSecret = core.getInput('account');
-    const relaychainUrl = core.getInput('relaychainUrl');
+    // `relaychainUrl` is the original name of `governanceChainUrl`, kept as an alias.
+    if (core.getInput('governanceChainUrl') && core.getInput('relaychainUrl')) {
+      core.setFailed("Set only one of 'governanceChainUrl' and 'relaychainUrl' (deprecated alias).");
+      process.exit(1);
+    }
+    const governanceChainUrl = core.getInput('governanceChainUrl') || core.getInput('relaychainUrl');
     const dryRun = core.getBooleanInput('dryRun');
     const commitHash = core.getInput('commitHash');
     const wsProviderTargetChain = new WsProvider(targetChainUrl);
@@ -109,10 +115,11 @@ async function main() {
     const codeHash = blake2AsHex(wasmCode);
     console.log(`New runtime code hash: ${codeHash}`);
 
-    // 6. Connect to manager chain API (for account queries, etc.)
+    // 6. Connect to manager chain API (for account queries, etc.): the governance chain if one is
+    // given (the upgrade is then authorized via XCM), otherwise the target chain itself.
     let apiManager;
-    if (relaychainUrl) {
-        const provider = new WsProvider(relaychainUrl);
+    if (governanceChainUrl) {
+        const provider = new WsProvider(governanceChainUrl);
         apiManager = await ApiPromise.create({ provider });
     } else {
         apiManager = apiTargetChain;
@@ -178,6 +185,8 @@ async function main() {
 
     // 12. Check if there is already an authorized upgrade in progress
     let submitUpgradeCall = true;
+    let sentMessageId = null; // set if the authorize call was sent to the target chain via XCM
+    const targetChainEvents = [];
     const authorizedUpgrade = await apiTargetChain.query.system.authorizedUpgrade();
     if (authorizedUpgrade.isSome) {
       if (authorizedUpgrade.unwrap().codeHash.toString() === codeHash){
@@ -195,16 +204,35 @@ async function main() {
         // 13. Build the authorizeUpgrade extrinsic
         let upgradeCall = apiManager.tx.system.authorizeUpgrade(codeHash);
 
-        // 14. If relaychain URL is provided, wrap the call in an XCM envelope.
-        if (relaychainUrl) {
-          console.log("Wrapping the call in an XCM envelope for relaychain submission...");
+        // 14. If a governance chain is given, wrap the call in an XCM envelope sent from there.
+        // The governance chain is either the relay chain or a sibling parachain such as Asset Hub
+        // (e.g. a para whose XCM config only lets its GovernanceLocation act as Root).
+        if (governanceChainUrl) {
           const paraid = await apiTargetChain.query.parachainInfo.parachainId();
+          const fromSibling = !!apiManager.query.parachainInfo;
+          if (fromSibling) {
+            const governanceParaId = await apiManager.query.parachainInfo.parachainId();
+            if (governanceParaId.eq(paraid)) {
+              core.setFailed("governanceChainUrl points at the target chain; leave it empty to use the target chain's own sudo.");
+              process.exit(1);
+            }
+            console.log(`Wrapping the call in an XCM envelope sent from sibling parachain ${governanceParaId} to parachain ${paraid}...`);
+          } else {
+            console.log(`Wrapping the call in an XCM envelope sent from the relay chain to parachain ${paraid}...`);
+          }
+          const xcmPallet = apiManager.tx.xcmPallet || apiManager.tx.polkadotXcm;
+          if (!xcmPallet) {
+            core.setFailed("Governance chain has neither an xcmPallet nor a polkadotXcm pallet to send the upgrade XCM with.");
+            process.exit(1);
+          }
+          // Encode the call and query its weight with the target chain's metadata: it is executed there.
+          const targetCall = apiTargetChain.tx.system.authorizeUpgrade(codeHash);
           const upgradeCallInfo =
             await apiTargetChain.call.transactionPaymentCallApi.queryCallInfo(
-              upgradeCall.method,
-              upgradeCall.method.toU8a().length
+              targetCall.method,
+              targetCall.method.toU8a().length
             );
-          const dest = { V4: { parents: 0, interior: { X1: [{ Parachain: paraid }] } } };
+          const dest = { V4: { parents: fromSibling ? 1 : 0, interior: { X1: [{ Parachain: paraid }] } } };
           const message = {
             V4: [
                   {
@@ -218,13 +246,13 @@ async function main() {
                       originKind: 'Superuser',
                       requireWeightAtMost: upgradeCallInfo.weight,
                       call: {
-                        encoded: upgradeCall.method.toHex(),
+                        encoded: targetCall.method.toHex(),
                       },
                     },
                   },
                ]
             };
-          upgradeCall = apiManager.tx.xcmPallet.send(dest, message);
+          upgradeCall = xcmPallet.send(dest, message);
           console.log(`upgradeCall: ${upgradeCall.method.toHex()}`);
         }
 
@@ -252,21 +280,47 @@ async function main() {
         }
         if (!account){
             console.log(`::notice:: No account key is provided. Please run the following transaction and restart the job to finish the upgrade.
+                Submit on: ${governanceChainUrl || targetChainUrl}
                 Call: system.authorizeUpgrade(${codeHash})
                 Encoded call: ${upgradeCall.method.toHex()}`);
             process.exit(1);
         } else if (dryRun) {
             console.log("DRY RUN: Skip submitting authorizeUpgrade extrinsic...");
         } else {
-            // 16. Submit RPC call 1: authorizeUpgrade.
+            // 16a. When going via XCM, start collecting target chain events before submitting, so
+            // the block that processes our message can't be missed (checked in step 17).
+            if (governanceChainUrl) {
+              await apiTargetChain.rpc.chain.subscribeNewHeads(async (header) => {
+                try {
+                  const events = await (await apiTargetChain.at(header.hash)).query.system.events();
+                  targetChainEvents.push(...events);
+                } catch (err) {
+                  console.log(`::warning:: Could not read events of target block #${header.number}: ${err.message}`);
+                }
+              });
+            }
+            // 16b. Submit RPC call 1: authorizeUpgrade.
             console.log("Submitting authorizeUpgrade extrinsic...");
             await new Promise(async (resolve, reject) => {
               const unsub = await upgradeCall.signAndSend(account, (result) => {
-                console.log(`Current status: ${result.status}`);
-                if (result.status.isInBlock || result.status.isFinalized) {
-                  console.log(`Extrinsic included in block: ${result.status}`);
-                  unsub();
-                  resolve();
+                // polkadot.js swallows errors thrown in this callback, which would leave the
+                // promise pending forever: reject explicitly instead.
+                try {
+                  console.log(`Current status: ${result.status}`);
+                  if (result.status.isInBlock || result.status.isFinalized) {
+                    console.log(`Extrinsic included in block: ${result.status}`);
+                    unsub();
+                    const outcome = checkSubmitOutcome(apiManager.registry, result.events);
+                    if (outcome.error) {
+                      reject(new Error(`authorizeUpgrade extrinsic did not succeed: ${outcome.error}`));
+                      return;
+                    }
+                    sentMessageId = outcome.messageId;
+                    if (sentMessageId) console.log(`XCM sent, message id: ${sentMessageId}`);
+                    resolve();
+                  }
+                } catch (err) {
+                  reject(err);
                 }
               }).catch(reject);
             });
@@ -279,6 +333,13 @@ async function main() {
         console.log("Waiting 5m for chain to receive AuthorizedUpgrade event");
         for (let i = 0; i < 150; i++) {
             await new Promise(resolve => setTimeout(resolve, 2000)); // Sleep for 2 seconds
+            if (sentMessageId) {
+              const failure = findXcmFailure(targetChainEvents, sentMessageId);
+              if (failure) {
+                core.setFailed(`Target chain did not execute the authorizeUpgrade XCM (message ${sentMessageId}): ${failure}`);
+                process.exit(1);
+              }
+            }
             const authorizedUpgrade = await apiTargetChain.query.system.authorizedUpgrade();
             if (authorizedUpgrade.isSome) {
                 if (authorizedUpgrade.unwrap().codeHash.toString() === codeHash){

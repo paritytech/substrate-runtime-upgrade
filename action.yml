@@ -10,8 +10,11 @@ inputs:
   account:
     description: 'Account secret/mnemonic to sign the upgrade'
     required: false
+  governanceChainUrl:
+    description: 'WSS URL of the chain whose sudo authorizes the upgrade via XCM: the relay chain, or a sibling parachain such as Asset Hub. Leave empty to use the target chain''s own sudo.'
+    required: false
   relaychainUrl:
-    description: 'Relaychain WSS URL (if account is relaychain sudo)'
+    description: 'Deprecated alias of governanceChainUrl (relay chain WSS URL). Set only one of the two.'
     required: false
   dryRun:
     description: 'Validate inputs but do not submit any transactions'
